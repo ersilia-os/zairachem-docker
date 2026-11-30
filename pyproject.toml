@@ -24,7 +24,7 @@ rich-click    = "1.8.9"
 click         = "8.5.0"
 psutil        = "7.0.0"
 requests      = "2.34.2"
-eosframes     = "1.1.0"
+eosframes     = "1.2.0"
 fpsim2        = "0.7.4"  # Tanimoto search for the distance to the training set
 # lazy-qsar's model and numerics stack (not imported here): pinned so a release cannot change the
 # saved models or the numbers a run produces.
