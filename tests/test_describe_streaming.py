@@ -44,12 +44,48 @@ class _Reader:
     return out.drop_duplicates(subset="input")
 
 
-def _client(monkeypatch, tmp_path, inputs, stored, batch_size=7):
+class _Writer:
+  """Like isaura's: appends rows to a store that the next run's ``_stored_inputs`` sees."""
+
+  writes = []
+  store = set()
+  lock = None
+
+  def __init__(self, **kwargs):
+    pass
+
+  def write(self, df, show_progress=True):
+    # The describe pool shares one store connection, so a write is only safe under the lock.
+    assert type(self).lock is None or type(self).lock.depth > 0
+    type(self).writes.append(list(df["input"]))
+    type(self).store.update(df["input"])
+
+
+class _Lock:
+  """The store lock, counting how deep it is held."""
+
+  def __init__(self):
+    self.depth = 0
+
+  def __enter__(self):
+    self.depth += 1
+
+  def __exit__(self, *exc):
+    self.depth -= 1
+    return False
+
+
+def _client(monkeypatch, tmp_path, inputs, stored, batch_size=7, keep_store=False):
   """A client whose store holds ``stored`` and whose model server computes the rest."""
   _Reader.calls = []
-  monkeypatch.setattr(api, "_isaura_classes", lambda: (_Reader, None))
+  _Writer.writes = []
+  _Writer.store = _Writer.store if keep_store else set()
+  _Writer.lock = _Lock()
+  monkeypatch.setattr(BinaryStreamClient, "_store_lock", _Writer.lock)
+  monkeypatch.setattr(api, "_isaura_classes", lambda: (_Reader, _Writer))
   client = BinaryStreamClient.__new__(BinaryStreamClient)
   client.model_id, client.version, client.read_store = "eosxxxx", "v1", "bucket"
+  client.contribute_store = None
   client.path = str(tmp_path)
   client.logger = api.logger
   client.input_data = list(inputs)
@@ -61,7 +97,9 @@ def _client(monkeypatch, tmp_path, inputs, stored, batch_size=7):
   client._show_progress = False
   client._progress_cb = lambda *event: None
   client._provenance_kind = "featurizers"
-  client._stored_inputs = lambda: set(stored)
+  already = set(stored)
+  client._stored_inputs = lambda: already | _Writer.store
+  client.resolve_version = lambda model_id, bucket: "v1"
   client.computed_batches = []
 
   def fetch(batch, idx_offset):
@@ -79,6 +117,7 @@ def _molecules(n):
 def _both_ways(client, tmp_path, batch_size):
   """The same run with and without an output H5: ``(in-memory result, H5 result)``."""
   memory = client._run_hybrid(output_h5=None, isaura_batch_size=batch_size)
+  client.memory_computed = client._computed_results
   client._computed_results = None
   h5 = client._run_hybrid(output_h5=str(tmp_path / "out.h5"), isaura_batch_size=batch_size)
   return memory, h5
@@ -116,41 +155,10 @@ def test_a_mixed_run_takes_each_row_from_its_own_side(monkeypatch, tmp_path):
   values = ChunkedH5Store(h5["h5_file"]).values()
   from_store = values[:, 0] >= 1000
   assert from_store.tolist() == [s in set(stored) for s in inputs]
-  # What is contributed back is only the cache misses, and the in-memory run agrees.
-  assert client._computed_results["inputs"] == [s for s in inputs if s not in set(stored)]
-
-
-def test_the_computed_rows_are_removed_after_contributing(monkeypatch, tmp_path):
-  inputs = _molecules(25)
-  client = _client(monkeypatch, tmp_path, inputs, stored=inputs[:10])
-  client.contribute_store = "bucket"
-  seen = {}
-
-  def contribute(results, batch_size):
-    store = ChunkedH5Store(results["h5_file"])
-    seen["inputs"] = store.inputs()
-    seen["rows"] = store.shape()[0]
-
-  client._contribute = contribute
-  client.resolve_version = lambda model_id, bucket: "v1"
-  client.run(output_h5=str(tmp_path / "out.h5"), isaura_batch_size=10)
-  assert seen["inputs"] == inputs[10:] and seen["rows"] == 15  # the writer could read them
-  assert sorted(p.name for p in tmp_path.iterdir() if "computed" in p.name) == []
-  assert ChunkedH5Store(str(tmp_path / "out.h5")).shape() == (25, len(COLS))
-
-
-def test_a_failed_read_leaves_no_computed_rows_behind(monkeypatch, tmp_path):
-  inputs = _molecules(25)
-  client = _client(monkeypatch, tmp_path, inputs, stored=inputs[:10])
-
-  class _Failing(_Reader):
-    def read(self, df):
-      raise SystemExit("query failed")  # what isaura does on a read error
-
-  monkeypatch.setattr(api, "_isaura_classes", lambda: (_Failing, None))
-  with pytest.raises(SystemExit):
-    client._run_hybrid(output_h5=str(tmp_path / "out.h5"), isaura_batch_size=10)
-  assert [p.name for p in tmp_path.iterdir() if "computed" in p.name] == []
+  # The in-memory run hands the cache misses to run() to contribute; this one contributes them
+  # itself, block by block, so there is nothing left for run() to write.
+  assert client.memory_computed["inputs"] == [s for s in inputs if s not in set(stored)]
+  assert client._computed_results is None
 
 
 def test_repeated_molecules_come_out_one_row_each(monkeypatch, tmp_path):
@@ -218,6 +226,155 @@ def test_the_peak_memory_is_a_block_not_the_matrix(monkeypatch, tmp_path):
   finally:
     tracemalloc.stop()
   assert peak < matrix_bytes / 2, f"peak {peak / 1e6:.1f} MB vs matrix {matrix_bytes / 1e6:.1f} MB"
+
+
+def _run_with_store(client, tmp_path, batch):
+  client.contribute_store = "bucket"
+  return client.run(output_h5=str(tmp_path / "out.h5"), isaura_batch_size=batch)
+
+
+def test_each_block_contributes_its_own_computed_rows_once(monkeypatch, tmp_path):
+  inputs = _molecules(47)
+  stored = inputs[3:12] + inputs[30:41]
+  client = _client(monkeypatch, tmp_path, inputs, stored)
+  contributed = []
+  real = client._contribute
+
+  def spy(results, batch_size):
+    # The block is already a chunk of the output when its rows are written.
+    contributed.append((ChunkedH5Store(str(tmp_path / "out.h5")).shape()[0], results))
+    real(results, batch_size)
+
+  client._contribute = spy
+  _run_with_store(client, tmp_path, 10)
+  expected = [[s for s in inputs[lo : lo + 10] if s not in set(stored)] for lo in range(0, 47, 10)]
+  expected = [block for block in expected if block]
+  assert [list(r["inputs"]) for _, r in contributed] == expected
+  assert _Writer.writes == expected  # one write per block, nothing written a second time
+  for (rows_saved, results), block in zip(contributed, expected):
+    assert results["data"].tolist() == [_value(s, False).tolist() for s in block]
+  # Blocks 0-2 and the last compute something; block 3 is all stored, so it writes nothing.
+  assert [rows for rows, _ in contributed] == [10, 20, 30, 47]
+  assert client._computed_results is None
+
+
+def test_without_a_contribute_store_nothing_is_written(monkeypatch, tmp_path):
+  inputs = _molecules(25)
+  client = _client(monkeypatch, tmp_path, inputs, stored=inputs[:5])
+  client.run(output_h5=str(tmp_path / "out.h5"), isaura_batch_size=10)
+  assert _Writer.writes == []
+
+
+def test_a_failed_contribute_is_fatal(monkeypatch, tmp_path):
+  inputs = _molecules(25)
+  client = _client(monkeypatch, tmp_path, inputs, stored=[])
+
+  class _Broken(_Writer):
+    def write(self, df, show_progress=True):
+      raise SystemExit("bucket missing")  # what isaura does on a missing bucket
+
+  monkeypatch.setattr(api, "_isaura_classes", lambda: (_Reader, _Broken))
+  with pytest.raises(RuntimeError, match="isaura contribute failed"):
+    _run_with_store(client, tmp_path, 10)
+  assert ChunkedH5Store(str(tmp_path / "out.h5")).shape()[0] == 10  # the failing block's chunk
+
+
+def test_a_run_that_dies_partway_resumes_from_the_finished_blocks(monkeypatch, tmp_path):
+  inputs = _molecules(47)
+  client = _client(monkeypatch, tmp_path, inputs, stored=[])
+  fetch = client._fetch_batch
+
+  def dying(batch, idx_offset):
+    if inputs[25] in batch:  # in the third block
+      raise RuntimeError("model server crashed")
+    return fetch(batch, idx_offset)
+
+  client._fetch_batch = dying
+  with pytest.raises(RuntimeError, match="model server crashed"):
+    _run_with_store(client, tmp_path, 10)
+  assert _Writer.writes == [inputs[0:10], inputs[10:20]]  # finished blocks are in the store
+  assert ChunkedH5Store(str(tmp_path / "out.h5")).shape()[0] == 20
+
+  second = _client(monkeypatch, tmp_path, inputs, stored=[], keep_store=True)
+  _run_with_store(second, tmp_path, 10)
+  # Only what the first run did not reach is computed and contributed.
+  assert [s for batch in second.computed_batches for s in batch] == inputs[20:]
+  assert _Writer.writes == [inputs[20:30], inputs[30:40], inputs[40:]]
+  values = ChunkedH5Store(str(tmp_path / "out.h5")).values()
+  assert values.shape == (47, len(COLS))
+  assert (values[:20, 0] >= 1000).all() and (values[20:, 0] < 1000).all()
+
+
+def test_nothing_stored_still_streams_by_block(monkeypatch, tmp_path):
+  inputs = _molecules(33)
+  client = _client(monkeypatch, tmp_path, inputs, stored=[])
+  memory, h5 = _both_ways(client, tmp_path, batch_size=10)
+  _same_matrix(memory, h5, 10)
+
+
+def test_a_block_of_inputs_that_are_not_smiles_does_not_abort_the_run(monkeypatch, tmp_path):
+  bad = ["C  C"] * 10
+  inputs = _molecules(10) + bad + _molecules(25)[10:]
+  client = _client(monkeypatch, tmp_path, inputs, stored=[])
+  _run_with_store(client, tmp_path, 10)
+  values = ChunkedH5Store(str(tmp_path / "out.h5")).values()
+  assert np.isnan(values[10:20]).all() and not np.isnan(values[:10]).any()
+  assert not any(s in bad for batch in client.computed_batches for s in batch)
+  # Nothing is cached for the inputs the model never saw.
+  assert _Writer.writes == [inputs[:10], inputs[20:30], inputs[30:]]
+
+
+def test_a_model_that_returns_nothing_still_aborts_the_run(monkeypatch, tmp_path):
+  inputs = _molecules(40)
+  client = _client(monkeypatch, tmp_path, inputs, stored=[])
+  client._fetch_batch = lambda batch, idx_offset: ([None] * len(batch), None)
+  with pytest.raises(RuntimeError, match="returned no descriptors for any of"):
+    _run_with_store(client, tmp_path, 10)
+  assert _Writer.writes == []
+
+
+def test_the_progress_total_is_the_runs_and_does_not_restart_per_block(monkeypatch, tmp_path):
+  inputs = _molecules(47)
+  stored = inputs[:13]
+  client = _client(monkeypatch, tmp_path, inputs, stored)
+  events = []
+  client._progress_cb = lambda *event: events.append(event)
+  client.run(output_h5=str(tmp_path / "out.h5"), isaura_batch_size=10)
+  assert [e for e in events if e[1] == "plan"] == [("eosxxxx", "plan", 13, 34)]
+  batches = [e[2:] for e in events if e[1] == "batch"]
+  # 34 misses fall in four blocks of 7, 10, 10 and 7; server batches of 7 give 1 + 2 + 2 + 1.
+  assert len(client.computed_batches) == 6
+  assert batches == [(done, 6) for done in range(1, 7)]
+
+
+def test_the_standalone_bar_counts_the_whole_run(monkeypatch, tmp_path):
+  inputs = _molecules(47)
+  client = _client(monkeypatch, tmp_path, inputs, stored=inputs[:13])
+  client._progress_cb = None
+  client._show_progress = True
+  bars = []
+
+  class _Bar:
+    def __init__(self):
+      self.tasks, self.advanced = [], 0
+      bars.append(self)
+
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *exc):
+      return False
+
+    def add_task(self, description, total):
+      self.tasks.append(total)
+      return 0
+
+    def advance(self, task, n):
+      self.advanced += n
+
+  monkeypatch.setattr(client, "_make_progress", _Bar)
+  client.run(output_h5=str(tmp_path / "out.h5"), isaura_batch_size=10)
+  assert len(bars) == 1 and bars[0].tasks == [34] and bars[0].advanced == 34
 
 
 def _lake_migration(monkeypatch, tmp_path, n_lake, batch):
@@ -293,3 +450,29 @@ def test_the_migration_of_one_block_is_one_read_and_one_write(monkeypatch, tmp_p
   pytest.importorskip("isaura")
   seen = _lake_migration(monkeypatch, tmp_path, n_lake=10, batch=10)
   assert seen["reads"] == [10] and seen["writes"] == [10] and seen["migrated"] == ("eosaaaa", 10)
+
+
+def _failing_on(client, failing):
+  def fetch(batch, idx_offset):
+    client.computed_batches.append(list(batch))
+    return [None if s in failing else _value(s, False) for s in batch], None
+
+  client._fetch_batch = fetch
+
+
+def test_the_failure_limit_is_a_share_of_the_whole_run(monkeypatch, tmp_path):
+  inputs = _molecules(300)
+  client = _client(monkeypatch, tmp_path, inputs, stored=[])
+  # 15 failures, all in the second block: over 10% of that block, under 10% of the run.
+  _failing_on(client, set(inputs[100:115]))
+  _run_with_store(client, tmp_path, 100)
+  values = ChunkedH5Store(str(tmp_path / "out.h5")).values()
+  assert np.isnan(values[100:115]).all() and not np.isnan(values[115:]).any()
+
+
+def test_a_run_over_the_failure_limit_still_aborts(monkeypatch, tmp_path):
+  inputs = _molecules(300)
+  client = _client(monkeypatch, tmp_path, inputs, stored=[])
+  _failing_on(client, set(inputs[::8]))  # 38 of 300, over the run's limit of 30
+  with pytest.raises(api.DescriptorFailedError, match="limit 10% of 300"):
+    _run_with_store(client, tmp_path, 100)
