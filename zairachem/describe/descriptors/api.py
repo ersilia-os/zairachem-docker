@@ -106,6 +106,13 @@ class BinaryStreamClient(ZairaBase):
   computed rows to the isaura project.
   """
 
+  #: Run-wide progress state set by _run_hybrid_streamed; the defaults leave a plain _run alone.
+  _batches_before = 0
+  _later_block_misses = ()
+  _run_progress = None
+  #: Run-wide failure budget set by _run_hybrid_streamed: [sent, failed, limit, valid misses].
+  _run_failures = None
+
   #: Response format used for every request, with no learning and no retry in the other one (a
   #: projector sends a single small request, where binary buys nothing); None learns it per image.
   fixed_output_type = None
@@ -717,6 +724,10 @@ class BinaryStreamClient(ZairaBase):
     # Wall-clock for this single model's run() (one client per Ersilia model, featurizer or
     # projection), recorded into provenance by _record_provenance for the report's per-model timing.
     self._run_t0 = time.perf_counter()
+    self._batches_before = 0
+    self._later_block_misses = ()
+    self._run_progress = None
+    self._run_failures = None
     if isaura_batch_size is None:
       isaura_batch_size = DEFAULT_ISAURA_BATCH_SIZE
     n_total = len(self.input_data)
@@ -781,24 +792,7 @@ class BinaryStreamClient(ZairaBase):
     except Exception as e:  # provenance is a best-effort record
       logger.debug(f"[describe] {self.model_id}: provenance not recorded: {e}")
 
-  def _assemble_results(self, full, cols, dtype, output_h5, isaura_batch_size):
-    n_total = full.shape[0]
-    if output_h5:
-      from zairachem.base.utils.matrices import ChunkedH5Store
-
-      h5_store = ChunkedH5Store(output_h5)
-      h5_store.create(len(cols), cols)
-      for lo in range(0, n_total, isaura_batch_size):
-        hi = min(lo + isaura_batch_size, n_total)
-        h5_store.save_chunk(full[lo:hi, :], self.input_data[lo:hi])
-      return {
-        "shape": (n_total, len(cols)),
-        "dtype": dtype,
-        "data": None,
-        "dims": cols,
-        "inputs": self.input_data,
-        "h5_file": output_h5,
-      }
+  def _assemble_results(self, full, cols, dtype):
     return {
       "shape": full.shape,
       "dtype": dtype,
@@ -831,34 +825,41 @@ class BinaryStreamClient(ZairaBase):
       finally:
         gc.collect()
 
+  def _read_block(self, smiles):
+    """Read the stored rows of ``smiles`` (one DataFrame row per input, in order).
+
+    The caller holds :attr:`_store_lock`: isaura's DuckDB/S3 layer is not thread-safe, so describe
+    (several models at once) must not open concurrent readers. Each block gets its own reader: a
+    reader keeps the first inputs it is given and would return that block again (isaura#29)."""
+    IsauraReader = _isaura_classes()[0]
+    r = IsauraReader(
+      model_id=self.model_id,
+      model_version=self.version,
+      input_csv=None,
+      approximate=False,
+      bucket=self.read_store,
+    )
+    try:
+      rdf = r.read(df=pd.DataFrame({"input": smiles}))
+    finally:
+      # Release the reader (and its DuckDB connection) deterministically before another thread
+      # can acquire the lock and open its own — avoids a cross-thread "connection already closed".
+      r = None
+    if "input" in rdf.columns:
+      rdf = rdf.drop_duplicates(subset="input").set_index("input").reindex(smiles).reset_index()
+    return rdf
+
   def _read_subset(self, smiles, isaura_batch_size):
     """Read descriptors for a subset of (project-present) molecules, aligned to `smiles` order.
 
-    Runs entirely under :attr:`_store_lock` — isaura's DuckDB/S3 layer is not thread-safe, so
-    describe (several models at once) must not open concurrent readers. The reads stay chunked
-    (with the inter-chunk gc) to bound peak memory on large reads. Each chunk gets its own reader:
-    a reader keeps the first inputs it is given and would return that chunk again (isaura#29)."""
+    Runs entirely under :attr:`_store_lock`. The reads stay chunked (with the inter-chunk gc) to
+    bound the peak memory of one read; the result is still the whole matrix, so this is the
+    in-memory path (see _run_hybrid_streamed for the one that bounds the whole run)."""
     cols = None
     rows = []
-    IsauraReader = _isaura_classes()[0]
     with BinaryStreamClient._store_lock:
       for lo in range(0, len(smiles), isaura_batch_size):
-        chunk = smiles[lo : lo + isaura_batch_size]
-        r = IsauraReader(
-          model_id=self.model_id,
-          model_version=self.version,
-          input_csv=None,
-          approximate=False,
-          bucket=self.read_store,
-        )
-        try:
-          rdf = r.read(df=pd.DataFrame({"input": chunk}))
-        finally:
-          # Release the reader (and its DuckDB connection) deterministically before another thread
-          # can acquire the lock and open its own — avoids a cross-thread "connection already closed".
-          r = None
-        if "input" in rdf.columns:
-          rdf = rdf.drop_duplicates(subset="input").set_index("input").reindex(chunk).reset_index()
+        rdf = self._read_block(smiles[lo : lo + isaura_batch_size])
         if cols is None:
           cols = rdf.columns.difference(["key", "input"]).tolist()
         rows.append(rdf[cols].values.astype("float32"))
@@ -889,6 +890,9 @@ class BinaryStreamClient(ZairaBase):
     n_from_project = len(present_idx)
     n_computed = len(absent_idx)
     self._announce_plan(n_from_project, n_computed)
+
+    if output_h5:
+      return self._run_hybrid_streamed(output_h5, isaura_batch_size, present_idx, absent_idx, dtype)
 
     cols = None
     read_vals = None
@@ -923,7 +927,147 @@ class BinaryStreamClient(ZairaBase):
       full[absent_idx] = comp_vals
 
     self._record_provenance(n_total, n_from_project, n_computed)
-    return self._assemble_results(full, cols, dtype, output_h5, isaura_batch_size)
+    return self._assemble_results(full, cols, dtype)
+
+  def _run_hybrid_streamed(self, output_h5, isaura_batch_size, present_idx, absent_idx, dtype):
+    """_run_hybrid for an ``output_h5``: peak memory is one block of rows, not the whole matrix.
+
+    The inputs are walked in order, one block of ``isaura_batch_size`` at a time. For each block the
+    stored rows are read from isaura, the cache misses are computed in memory, and the block is
+    saved as one chunk and then contributed to the store. A run that dies partway has therefore
+    cached every finished block, and the next run reads them. The chunks must stay about
+    ``isaura_batch_size`` rows long, because the steps after describe iterate over them and hold
+    one at a time.
+
+    Contributing happens here, so ``_computed_results`` stays None and ``run`` writes nothing more.
+    """
+    from zairachem.base.utils.matrices import ChunkedH5Store
+
+    n_total = len(self.input_data)
+    self._computed_results = None
+    cols = None
+    if present_idx:
+      # The stored columns define the layout, so learn them from one molecule before creating the store.
+      with BinaryStreamClient._store_lock:
+        first = self._read_block([self.input_data[present_idx[0]]])
+      cols = first.columns.difference(["key", "input"]).tolist()
+    is_present = np.zeros(n_total, dtype=bool)
+    is_present[present_idx] = True
+
+    # Valid cache misses per block, so progress can be reported against the run's total.
+    valid_misses = np.zeros(n_total, dtype=bool)
+    valid_misses[absent_idx] = [self._is_smiles(self.input_data[i]) for i in absent_idx]
+    block_misses = [
+      int(valid_misses[lo : lo + isaura_batch_size].sum())
+      for lo in range(0, n_total, isaura_batch_size)
+    ]
+    show = getattr(self, "_show_progress", True) and getattr(self, "_progress_cb", None) is None
+    progress = self._make_progress() if show and sum(block_misses) else None
+
+    h5_store = None
+    try:
+      with progress or contextlib.nullcontext():
+        if progress:
+          task = progress.add_task(
+            f"  [yellow]computing[/] [bold]{self.model_id}[/]", total=sum(block_misses)
+          )
+          self._run_progress = (progress, task)
+        # The failure limit is a share of the whole run's misses, as in the one-call path, so one
+        # block with many failures does not stop a run that is within the limit overall.
+        n_valid = int(sum(block_misses))
+        self._run_failures = [
+          0,
+          0,
+          max(DESCRIBE_MIN_FAILED_ALLOWED, DESCRIBE_MAX_FAILED_FRACTION * n_valid),
+          n_valid,
+        ]
+        for k, lo in enumerate(range(0, n_total, isaura_batch_size)):
+          hi = min(lo + isaura_batch_size, n_total)
+          inputs = self.input_data[lo:hi]
+          stored = np.flatnonzero(is_present[lo:hi])
+          missing = np.flatnonzero(~is_present[lo:hi])
+          rdf = None
+          if stored.size:
+            with BinaryStreamClient._store_lock:
+              rdf = self._read_block([inputs[j] for j in stored])
+          comp = None
+          if missing.size:
+            self._later_block_misses = block_misses[k + 1 :]
+            comp = self._compute_misses([inputs[j] for j in missing])
+          if cols is None:
+            # Nothing stored: the model's own columns define the layout, as in the in-memory run.
+            cols = comp.get("dims") or self.resolve_dims()
+          if h5_store is None:
+            h5_store = ChunkedH5Store(output_h5)
+            h5_store.create(len(cols), cols)
+          block = np.full((hi - lo, len(cols)), np.nan, dtype="float32")
+          if rdf is not None:
+            block[stored] = rdf[cols].values.astype("float32")
+            del rdf
+          if comp is not None:
+            block[missing] = np.asarray(comp["data"], dtype="float32")
+          h5_store.save_chunk(block, inputs)
+          del block
+          if comp is not None:
+            self._contribute_block(comp, valid_misses[lo:hi][missing], isaura_batch_size)
+          del comp
+          gc.collect()
+      sent, failed = self._run_failures[:2] if self._run_failures else (0, 0)
+      if sent and failed == sent:
+        raise RuntimeError(
+          f"Model '{self.model_id}' returned no descriptors for any of {sent:,} "
+          "molecules. Check the model container logs (docker logs) for the underlying error."
+        )
+    finally:
+      self._run_progress = None
+      self._later_block_misses = ()
+      self._batches_before = 0
+      self._run_failures = None
+    # After the loop, so the recorded time includes reading the stored rows.
+    self._record_provenance(n_total, len(present_idx), len(absent_idx))
+    return {
+      "shape": (n_total, len(cols)),
+      "dtype": dtype,
+      "data": None,
+      "dims": cols,
+      "inputs": self.input_data,
+      "h5_file": output_h5,
+    }
+
+  def _compute_misses(self, smiles):
+    """Compute ``smiles`` (cache misses) with the model server, in memory, one row per input.
+
+    A non-SMILES input and a molecule the model failed on come back as NaN rows.
+    """
+    saved = self.input_data
+    try:
+      self.input_data = smiles
+      return self._run(output_h5=None)
+    finally:
+      self.input_data = saved
+
+  def _contribute_block(self, comp, is_valid, isaura_batch_size):
+    """Write one block's freshly computed rows to the contribute store, under the store lock.
+
+    Only rows the model answered are written: a non-SMILES input has no descriptor to cache, and a
+    molecule the model failed on must not be cached as NaN before the run knows whether the model
+    is working at all (it could be dead, and this block written before the run stops). A write
+    failure is fatal (see _contribute).
+    """
+    if not self.contribute_store:
+      return
+    data = np.asarray(comp["data"])
+    answered = ~np.isnan(data).all(axis=1) if data.size else np.zeros(len(is_valid), dtype=bool)
+    rows = np.flatnonzero(is_valid & answered)
+    if not rows.size:
+      return
+    block = {
+      "data": data[rows],
+      "inputs": [comp["inputs"][i] for i in rows],
+      "dims": comp["dims"],
+    }
+    with BinaryStreamClient._store_lock:
+      self._contribute(block, isaura_batch_size)
 
   def _run(self, output_h5=None):
     try:
@@ -934,7 +1078,9 @@ class BinaryStreamClient(ZairaBase):
       any_results, n_ok = self._stream_batches(checked_input, good_idx, h5_store, per_item_rows)
       # A live server that returns nothing for any valid molecule means the model is broken in both
       # modalities — abort loudly rather than train on an all-NaN descriptor matrix.
-      if checked_input and n_ok == 0:
+      # A block of a streamed run is judged with the whole run (see _run_hybrid_streamed), so a block
+      # whose few misses all fail does not stop a run the model is otherwise answering.
+      if checked_input and n_ok == 0 and self._run_failures is None:
         raise RuntimeError(
           f"Model '{self.model_id}' returned no descriptors for any of {len(checked_input):,} "
           "molecules. Check the model container logs (docker logs) for the underlying error."
@@ -1023,16 +1169,19 @@ class BinaryStreamClient(ZairaBase):
     # (rich permits a single live display at a time) and when a monitor callback is wired (the
     # step's shared live table reports batch progress instead, via ("batch", done, total)).
     show = getattr(self, "_show_progress", True) and getattr(self, "_progress_cb", None) is None
-    progress = self._make_progress() if show else None
+    # A run that computes block by block (_run_hybrid_streamed) owns one bar for the whole run.
+    shared = self._run_progress if show else None
+    progress = shared[0] if shared else (self._make_progress() if show else None)
     try:
-      with progress if show else contextlib.nullcontext():
-        task = (
-          progress.add_task(
+      with progress if show and not shared else contextlib.nullcontext():
+        if shared:
+          task = shared[1]
+        elif show:
+          task = progress.add_task(
             f"  [yellow]computing[/] [bold]{self.model_id}[/]", total=len(checked_input)
           )
-          if show
-          else None
-        )
+        else:
+          task = None
         start, batch_i = 0, 0
         # A share of the molecules, but never fewer than a few, so that one molecule the model
         # cannot process does not fail a small input.
@@ -1056,17 +1205,28 @@ class BinaryStreamClient(ZairaBase):
             n_ok += self._fill_rows(per_item_rows, arrays_out, good_idx, start)
           start += len(batch)
           batch_i += 1
-          if start - n_ok > max_failed:
+          run = self._run_failures
+          sent, failed = (run[0] + start, run[1] + start - n_ok) if run else (start, start - n_ok)
+          limit, n_all = (run[2], run[3]) if run else (max_failed, len(checked_input))
+          if failed > limit:
             raise DescriptorFailedError(
-              f"Model '{self.model_id}' failed on {start - n_ok:,} of the first {start:,} molecules "
-              f"(limit {DESCRIBE_MAX_FAILED_FRACTION:.0%} of {len(checked_input):,}), even when "
+              f"Model '{self.model_id}' failed on {failed:,} of the first {sent:,} molecules "
+              f"(limit {DESCRIBE_MAX_FAILED_FRACTION:.0%} of {n_all:,}), even when "
               "sent in small requests."
             )
           if show:
             progress.advance(task, len(arrays_out))
           else:
             remaining = -(-(len(checked_input) - start) // self.batch_size)
-            self._report("batch", batch_i, batch_i + remaining)
+            # Batches of this block plus the earlier and later blocks of the run, so the count and
+            # the total do not restart with each block.
+            later = sum(-(-m // self.batch_size) for m in self._later_block_misses)
+            done = self._batches_before + batch_i
+            self._report("batch", done, done + remaining + later)
+        self._batches_before += batch_i
+        if self._run_failures:
+          self._run_failures[0] += start
+          self._run_failures[1] += start - n_ok
     finally:
       self.logger.info(f"Total elapsed: {total_time:.4f}s")
     return any_results, n_ok

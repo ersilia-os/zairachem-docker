@@ -17,7 +17,7 @@ from zairachem.base.utils.logging import logger
 from zairachem.base.utils.model_version import ersilia_model_version
 from zairachem.base.utils.progress import LiveTableMonitor
 from zairachem.base.utils.utils import get_bucket_records
-from zairachem.base.vars import DEFAULT_ISAURA_BUCKET
+from zairachem.base.vars import DEFAULT_ISAURA_BATCH_SIZE, DEFAULT_ISAURA_BUCKET
 
 
 class _NullProgress:
@@ -491,24 +491,30 @@ def create_and_migrate_project(project, featurizer_ids, projection_ids, smiles, 
         if not present:
           migrated = "0"
         else:
-          monitor.set_substep(m, f"reading {len(present):,}")
-          in_csv = _write_smiles_csv(present)
-          try:
-            df = IsauraReader(
-              model_id=m,
-              model_version=version,
-              input_csv=in_csv,
-              approximate=False,
-              bucket=DEFAULT_ISAURA_BUCKET,
-            ).read()
-          finally:
-            os.unlink(in_csv)
-          n = len(df) if df is not None else 0
-          if n:
-            monitor.set_substep(m, f"writing {n:,}")
-            IsauraWriter(input_csv=None, model_id=m, model_version=version, bucket=project).write(
-              df=df
-            )
+          # One block at a time, each with its own reader (isaura#29), so the lake rows are never
+          # all in memory (a million molecules read and written at once is tens of GB).
+          n = 0
+          for lo in range(0, len(present), DEFAULT_ISAURA_BATCH_SIZE):
+            block = present[lo : lo + DEFAULT_ISAURA_BATCH_SIZE]
+            monitor.set_substep(m, f"reading {lo + len(block):,}/{len(present):,}")
+            in_csv = _write_smiles_csv(block)
+            try:
+              df = IsauraReader(
+                model_id=m,
+                model_version=version,
+                input_csv=in_csv,
+                approximate=False,
+                bucket=DEFAULT_ISAURA_BUCKET,
+              ).read()
+            finally:
+              os.unlink(in_csv)
+            if df is not None and len(df):
+              monitor.set_substep(m, f"writing {n + len(df):,}")
+              IsauraWriter(input_csv=None, model_id=m, model_version=version, bucket=project).write(
+                df=df
+              )
+              n += len(df)
+            del df
           migrated = f"{n:,}"
         if output_dir is not None:
           record_migration(
