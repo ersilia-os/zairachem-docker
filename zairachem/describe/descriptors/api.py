@@ -1012,6 +1012,12 @@ class BinaryStreamClient(ZairaBase):
             self._contribute_block(comp, valid_misses[lo:hi][missing], isaura_batch_size)
           del comp
           gc.collect()
+      sent, failed = self._run_failures[:2] if self._run_failures else (0, 0)
+      if sent and failed == sent:
+        raise RuntimeError(
+          f"Model '{self.model_id}' returned no descriptors for any of {sent:,} "
+          "molecules. Check the model container logs (docker logs) for the underlying error."
+        )
     finally:
       self._run_progress = None
       self._later_block_misses = ()
@@ -1043,14 +1049,20 @@ class BinaryStreamClient(ZairaBase):
   def _contribute_block(self, comp, is_valid, isaura_batch_size):
     """Write one block's freshly computed rows to the contribute store, under the store lock.
 
-    Only the inputs the model was asked about are written: a non-SMILES input has no descriptor to
-    cache. A write failure is fatal (see _contribute).
+    Only rows the model answered are written: a non-SMILES input has no descriptor to cache, and a
+    molecule the model failed on must not be cached as NaN before the run knows whether the model
+    is working at all (it could be dead, and this block written before the run stops). A write
+    failure is fatal (see _contribute).
     """
-    if not self.contribute_store or not is_valid.any():
+    if not self.contribute_store:
       return
-    rows = np.flatnonzero(is_valid)
+    data = np.asarray(comp["data"])
+    answered = ~np.isnan(data).all(axis=1) if data.size else np.zeros(len(is_valid), dtype=bool)
+    rows = np.flatnonzero(is_valid & answered)
+    if not rows.size:
+      return
     block = {
-      "data": np.asarray(comp["data"])[rows],
+      "data": data[rows],
       "inputs": [comp["inputs"][i] for i in rows],
       "dims": comp["dims"],
     }
@@ -1066,7 +1078,9 @@ class BinaryStreamClient(ZairaBase):
       any_results, n_ok = self._stream_batches(checked_input, good_idx, h5_store, per_item_rows)
       # A live server that returns nothing for any valid molecule means the model is broken in both
       # modalities — abort loudly rather than train on an all-NaN descriptor matrix.
-      if checked_input and n_ok == 0:
+      # A block of a streamed run is judged with the whole run (see _run_hybrid_streamed), so a block
+      # whose few misses all fail does not stop a run the model is otherwise answering.
+      if checked_input and n_ok == 0 and self._run_failures is None:
         raise RuntimeError(
           f"Model '{self.model_id}' returned no descriptors for any of {len(checked_input):,} "
           "molecules. Check the model container logs (docker logs) for the underlying error."

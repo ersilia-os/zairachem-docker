@@ -328,7 +328,8 @@ def test_a_model_that_returns_nothing_still_aborts_the_run(monkeypatch, tmp_path
   inputs = _molecules(40)
   client = _client(monkeypatch, tmp_path, inputs, stored=[])
   client._fetch_batch = lambda batch, idx_offset: ([None] * len(batch), None)
-  with pytest.raises(RuntimeError, match="returned no descriptors for any of"):
+  # Past the run's failure limit after a few blocks, as on main for the same input.
+  with pytest.raises(api.DescriptorFailedError):
     _run_with_store(client, tmp_path, 10)
   assert _Writer.writes == []
 
@@ -476,3 +477,34 @@ def test_a_run_over_the_failure_limit_still_aborts(monkeypatch, tmp_path):
   _failing_on(client, set(inputs[::8]))  # 38 of 300, over the run's limit of 30
   with pytest.raises(api.DescriptorFailedError, match="limit 10% of 300"):
     _run_with_store(client, tmp_path, 100)
+
+
+def test_a_small_run_where_the_model_returns_nothing_still_aborts(monkeypatch, tmp_path):
+  inputs = _molecules(
+    6
+  )  # under the minimum failures allowed, so only the end-of-run check can stop it
+  client = _client(monkeypatch, tmp_path, inputs, stored=[])
+  _failing_on(client, set(inputs))
+  with pytest.raises(RuntimeError, match="returned no descriptors for any of 6"):
+    _run_with_store(client, tmp_path, 3)
+
+
+def test_a_block_whose_few_misses_all_fail_does_not_abort_the_run(monkeypatch, tmp_path):
+  inputs = _molecules(100)
+  stored = [s for i, s in enumerate(inputs) if 10 <= i < 20 and i not in (12, 17)]
+  client = _client(monkeypatch, tmp_path, inputs, stored)
+  _failing_on(client, {inputs[12], inputs[17]})  # the only misses of the second block
+  _run_with_store(client, tmp_path, 10)
+  values = ChunkedH5Store(str(tmp_path / "out.h5")).values()
+  assert (
+    np.isnan(values[[12, 17]]).all() and not np.isnan(np.delete(values, [12, 17], axis=0)).any()
+  )
+
+
+def test_a_molecule_the_model_failed_on_is_not_cached(monkeypatch, tmp_path):
+  inputs = _molecules(30)
+  client = _client(monkeypatch, tmp_path, inputs, stored=[])
+  _failing_on(client, {inputs[4]})
+  _run_with_store(client, tmp_path, 10)
+  written = [s for block in _Writer.writes for s in block]
+  assert inputs[4] not in written and len(written) == 29
