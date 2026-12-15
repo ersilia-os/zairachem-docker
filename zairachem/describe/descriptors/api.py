@@ -717,6 +717,7 @@ class BinaryStreamClient(ZairaBase):
     # Wall-clock for this single model's run() (one client per Ersilia model, featurizer or
     # projection), recorded into provenance by _record_provenance for the report's per-model timing.
     self._run_t0 = time.perf_counter()
+    self._computed_h5 = None
     if isaura_batch_size is None:
       isaura_batch_size = DEFAULT_ISAURA_BATCH_SIZE
     n_total = len(self.input_data)
@@ -752,10 +753,14 @@ class BinaryStreamClient(ZairaBase):
       except Exception as e:
         logger.error(f"Unhandled error in run: {e}")
         raise
-    if to_contribute is not None:
-      # Serial across the describe pool — only one model touches the store at a time.
-      with BinaryStreamClient._store_lock:
-        self._contribute(to_contribute, isaura_batch_size)
+    try:
+      if to_contribute is not None:
+        # Serial across the describe pool — only one model touches the store at a time.
+        with BinaryStreamClient._store_lock:
+          self._contribute(to_contribute, isaura_batch_size)
+    finally:
+      # The contribute above is the last reader of the computed rows kept beside the output.
+      self._remove_computed_h5()
     # When a monitor callback is wired, the step's live table reports completion (per row); only
     # print the standalone success line for the unmonitored/standalone case.
     if getattr(self, "_progress_cb", None) is None:
@@ -781,24 +786,7 @@ class BinaryStreamClient(ZairaBase):
     except Exception as e:  # provenance is a best-effort record
       logger.debug(f"[describe] {self.model_id}: provenance not recorded: {e}")
 
-  def _assemble_results(self, full, cols, dtype, output_h5, isaura_batch_size):
-    n_total = full.shape[0]
-    if output_h5:
-      from zairachem.base.utils.matrices import ChunkedH5Store
-
-      h5_store = ChunkedH5Store(output_h5)
-      h5_store.create(len(cols), cols)
-      for lo in range(0, n_total, isaura_batch_size):
-        hi = min(lo + isaura_batch_size, n_total)
-        h5_store.save_chunk(full[lo:hi, :], self.input_data[lo:hi])
-      return {
-        "shape": (n_total, len(cols)),
-        "dtype": dtype,
-        "data": None,
-        "dims": cols,
-        "inputs": self.input_data,
-        "h5_file": output_h5,
-      }
+  def _assemble_results(self, full, cols, dtype):
     return {
       "shape": full.shape,
       "dtype": dtype,
@@ -831,34 +819,41 @@ class BinaryStreamClient(ZairaBase):
       finally:
         gc.collect()
 
+  def _read_block(self, smiles):
+    """Read the stored rows of ``smiles`` (one DataFrame row per input, in order).
+
+    The caller holds :attr:`_store_lock`: isaura's DuckDB/S3 layer is not thread-safe, so describe
+    (several models at once) must not open concurrent readers. Each block gets its own reader: a
+    reader keeps the first inputs it is given and would return that block again (isaura#29)."""
+    IsauraReader = _isaura_classes()[0]
+    r = IsauraReader(
+      model_id=self.model_id,
+      model_version=self.version,
+      input_csv=None,
+      approximate=False,
+      bucket=self.read_store,
+    )
+    try:
+      rdf = r.read(df=pd.DataFrame({"input": smiles}))
+    finally:
+      # Release the reader (and its DuckDB connection) deterministically before another thread
+      # can acquire the lock and open its own — avoids a cross-thread "connection already closed".
+      r = None
+    if "input" in rdf.columns:
+      rdf = rdf.drop_duplicates(subset="input").set_index("input").reindex(smiles).reset_index()
+    return rdf
+
   def _read_subset(self, smiles, isaura_batch_size):
     """Read descriptors for a subset of (project-present) molecules, aligned to `smiles` order.
 
-    Runs entirely under :attr:`_store_lock` — isaura's DuckDB/S3 layer is not thread-safe, so
-    describe (several models at once) must not open concurrent readers. The reads stay chunked
-    (with the inter-chunk gc) to bound peak memory on large reads. Each chunk gets its own reader:
-    a reader keeps the first inputs it is given and would return that chunk again (isaura#29)."""
+    Runs entirely under :attr:`_store_lock`. The reads stay chunked (with the inter-chunk gc) to
+    bound the peak memory of one read; the result is still the whole matrix, so this is the
+    in-memory path (see _run_hybrid_streamed for the one that bounds the whole run)."""
     cols = None
     rows = []
-    IsauraReader = _isaura_classes()[0]
     with BinaryStreamClient._store_lock:
       for lo in range(0, len(smiles), isaura_batch_size):
-        chunk = smiles[lo : lo + isaura_batch_size]
-        r = IsauraReader(
-          model_id=self.model_id,
-          model_version=self.version,
-          input_csv=None,
-          approximate=False,
-          bucket=self.read_store,
-        )
-        try:
-          rdf = r.read(df=pd.DataFrame({"input": chunk}))
-        finally:
-          # Release the reader (and its DuckDB connection) deterministically before another thread
-          # can acquire the lock and open its own — avoids a cross-thread "connection already closed".
-          r = None
-        if "input" in rdf.columns:
-          rdf = rdf.drop_duplicates(subset="input").set_index("input").reindex(chunk).reset_index()
+        rdf = self._read_block(smiles[lo : lo + isaura_batch_size])
         if cols is None:
           cols = rdf.columns.difference(["key", "input"]).tolist()
         rows.append(rdf[cols].values.astype("float32"))
@@ -889,6 +884,15 @@ class BinaryStreamClient(ZairaBase):
     n_from_project = len(present_idx)
     n_computed = len(absent_idx)
     self._announce_plan(n_from_project, n_computed)
+
+    if output_h5:
+      try:
+        return self._run_hybrid_streamed(
+          output_h5, isaura_batch_size, present_idx, absent_idx, dtype
+        )
+      except BaseException:
+        self._remove_computed_h5()
+        raise
 
     cols = None
     read_vals = None
@@ -923,7 +927,93 @@ class BinaryStreamClient(ZairaBase):
       full[absent_idx] = comp_vals
 
     self._record_provenance(n_total, n_from_project, n_computed)
-    return self._assemble_results(full, cols, dtype, output_h5, isaura_batch_size)
+    return self._assemble_results(full, cols, dtype)
+
+  def _run_hybrid_streamed(self, output_h5, isaura_batch_size, present_idx, absent_idx, dtype):
+    """_run_hybrid for an ``output_h5``: peak memory is one block of rows, not the whole matrix.
+
+    The cache misses are computed first, into a temporary chunked H5 beside ``output_h5``. Then the
+    inputs are walked in order, one block of ``isaura_batch_size`` at a time: the block's stored
+    rows are read from isaura, its computed rows are taken from the temporary H5, and the block is
+    saved as one chunk. The chunks must stay about ``isaura_batch_size`` rows long, because the
+    steps after describe iterate over them and hold one at a time.
+    """
+    from zairachem.base.utils.matrices import ChunkedH5Store
+
+    n_total = len(self.input_data)
+    # Position in the temporary H5 of each input's computed row; -1 for the stored ones and for
+    # the inputs the model never saw (not SMILES), which stay NaN as in the in-memory path.
+    computed_row = np.full(n_total, -1, dtype=np.int64)
+    comp_cols = None
+    self._computed_results = None
+    if absent_idx:
+      saved = self.input_data
+      try:
+        self.input_data = [saved[i] for i in absent_idx]
+        self._computed_h5 = self._computed_h5_path(output_h5)
+        comp = self._run(output_h5=self._computed_h5)
+        valid = [k for k, s in enumerate(self.input_data) if self._is_smiles(s)]
+      finally:
+        self.input_data = saved
+      # The model's H5 holds only the valid ones, in input order.
+      computed_row[np.asarray(absent_idx)[valid]] = np.arange(len(valid))
+      comp_cols = comp.get("dims") or self.resolve_dims()
+      # `comp` holds exactly the cache-miss rows, so it's what we contribute back to the store.
+      self._computed_results = comp
+
+    cols = None
+    if present_idx:
+      # The stored columns define the layout, so learn them from one molecule before creating the store.
+      with BinaryStreamClient._store_lock:
+        first = self._read_block([self.input_data[present_idx[0]]])
+      cols = first.columns.difference(["key", "input"]).tolist()
+    if cols is None:
+      cols = comp_cols or self.resolve_dims()
+    is_present = np.zeros(n_total, dtype=bool)
+    is_present[present_idx] = True
+
+    h5_store = ChunkedH5Store(output_h5)
+    h5_store.create(len(cols), cols)
+    computed = ChunkedH5Store(self._computed_h5) if absent_idx else None
+    for lo in range(0, n_total, isaura_batch_size):
+      hi = min(lo + isaura_batch_size, n_total)
+      block = np.full((hi - lo, len(cols)), np.nan, dtype="float32")
+      stored = np.flatnonzero(is_present[lo:hi])
+      if stored.size:
+        with BinaryStreamClient._store_lock:
+          rdf = self._read_block([self.input_data[lo + j] for j in stored])
+        block[stored] = rdf[cols].values.astype("float32")
+        del rdf
+      fresh = np.flatnonzero(computed_row[lo:hi] >= 0)
+      if fresh.size:
+        block[fresh] = computed.take_rows(computed_row[lo:hi][fresh])
+      h5_store.save_chunk(block, self.input_data[lo:hi])
+      del block
+      gc.collect()
+    # After the loop, so the recorded time includes reading the stored rows.
+    self._record_provenance(n_total, len(present_idx), len(absent_idx))
+    return {
+      "shape": (n_total, len(cols)),
+      "dtype": dtype,
+      "data": None,
+      "dims": cols,
+      "inputs": self.input_data,
+      "h5_file": output_h5,
+    }
+
+  @staticmethod
+  def _computed_h5_path(output_h5):
+    root, ext = os.path.splitext(output_h5)
+    return f"{root}_computed{ext}"
+
+  def _remove_computed_h5(self):
+    """Delete the computed rows kept beside the output H5 (a no-op when there are none)."""
+    from zairachem.base.utils.matrices import remove_h5
+
+    path = getattr(self, "_computed_h5", None)
+    if path:
+      remove_h5(path)
+      self._computed_h5 = None
 
   def _run(self, output_h5=None):
     try:
